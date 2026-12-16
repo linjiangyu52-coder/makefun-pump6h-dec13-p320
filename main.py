@@ -1,280 +1,325 @@
-"""Second-wave dip bot for the pump.fun 6h paper replay.
+"""Pump.fun paper-replay bot (agent-fun/replay/v2), standalone stdlib only.
 
-Most new bonding curves die quietly, and chasing the first vertical move
-means providing exit liquidity. This bot waits for the second wave: a curve
-that already proved demand (many distinct buyers, deep real reserves, a
-real run-up from its first trade), then pulled back 14-38% from its peak
-while buy flow is returning in the recent window. It buys that dip small,
-and leaves mechanically and fast: tight stop, modest take-profit, a
-trailing stop once in profit, and a short time stop so a slot never rots.
+Strategy: wait for a young bonding curve to prove broad demand (many distinct
+buyers, mostly buy flow, real reserves in a mid range, price already run up
+several-fold from creation), then buy the pullback from its peak rather than
+chasing the top, provided buyers are still active in the last 150 slots.
+Position size scales with buyer breadth and reserve depth, and is halved when
+the creator dominates buy flow. Exits: -6% stop, +25% take-profit, trailing
+stop once up 8% (sell on a 6% drop from the position peak), or 700 slots held.
+Fully deterministic: no clock, no randomness, explicit sort orders everywhere.
 
-Deterministic: no clock, no randomness, iteration only over insertion
-ordered dicts and sorted candidate lists. Speaks agent-fun/replay/v2
-directly on stdin/stdout; no dependencies.
+Entry filters (all must hold): age 0..2400 slots, >=25 distinct buyers, real
+reserves 15..65 SOL, buy share of flow >=65%, price 1.8x..7x its creation
+price and pulled back to 62%..86% of the peak, and >=5 distinct buyers with
+net positive flow in the last 150 slots. Stake is 0.03..0.12 SOL scaled by
+buyer breadth (60%) and reserve depth (40%), capped by the per-order reserve
+bps limit, skipped under 0.02 SOL; one buy per coin, ever.
 """
 
 import json
 import sys
+from collections import deque
 
-LAMPORTS = 1_000_000_000
+LAMPORTS_PER_SOL = 1_000_000_000
+BUY_SLIPPAGE_BPS = 1500
+SELL_SLIPPAGE_BPS = 2500
+MIN_BUY_LAMPORTS = 20_000_000  # 0.02 SOL
 
-# Entry filters
-MIN_BUYERS = 25            # distinct buyers seen before we consider a coin
-MIN_REAL_SOL = 15.0        # real reserves (SOL) floor: proven demand
-MAX_REAL_SOL = 65.0       # above this the easy part of the curve is gone
-MAX_AGE_SLOTS = 2400       # only young coins (~6 min at 2.5 slots/s)
-MIN_BUY_SHARE = 0.65      # buy SOL / (buy+sell SOL)
-MAX_RUNUP = 7.0           # price vs first trade price ceiling
-MIN_RUNUP = 1.8          # some confirmation, not a flatline
-RECENT_SLOTS = 150        # recent-flow window
-MIN_RECENT_BUYERS = 5
 
-# Sizing / exits
-BASE_STAKE = int(0.03 * LAMPORTS)
-MAX_STAKE = int(0.12 * LAMPORTS)
-MIN_STAKE = int(0.02 * LAMPORTS)
-STOP_LOSS = -0.06
-TAKE_PROFIT = 0.25
-TRAIL_ARM = 0.08          # arm trailing stop after +22%
-TRAIL_GAP = 0.06          # exit if price falls 13% below peak
-MAX_HOLD_SLOTS = 700     # ~17 min, then free the slot
-SLIPPAGE_BPS = 2500
+def as_int(value, default=0):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
 
 
 class Coin:
-    __slots__ = ("mint", "created_slot", "buyers", "sellers", "buy_sol",
-                 "sell_sol", "first_price", "price", "peak_price",
-                 "real_sol", "complete", "recent", "creator", "creator_buy")
+    __slots__ = (
+        "mint", "created_slot", "creator", "buyers", "sellers",
+        "buy_sol", "sell_sol", "creator_buy", "first_price", "price",
+        "peak_price", "real_quote_reserves", "complete", "recent",
+    )
 
-    def __init__(self, mint, slot):
+    def __init__(self, mint):
         self.mint = mint
-        self.created_slot = slot
+        self.created_slot = None
+        self.creator = None
         self.buyers = set()
         self.sellers = set()
         self.buy_sol = 0.0
         self.sell_sol = 0.0
+        self.creator_buy = 0.0
         self.first_price = None
         self.price = None
         self.peak_price = None
-        self.real_sol = 0.0
+        self.real_quote_reserves = 0
         self.complete = False
-        self.recent = []          # (slot, user, is_buy, sol)
-        self.creator = None
-        self.creator_buy = 0.0
+        # (slot, user, is_buy, sol), pruned to the trailing 150 slots on
+        # every trade so a long replay cannot grow it without bound.
+        self.recent = deque()
+
+    def update_reserves(self, msg):
+        vt = as_int(msg.get("virtual_token_reserves"))
+        vq = as_int(msg.get("virtual_quote_reserves"))
+        if vt > 0 and vq > 0:
+            self.price = vq / vt
+            if self.first_price is None:
+                self.first_price = self.price
+            if self.peak_price is None or self.price > self.peak_price:
+                self.peak_price = self.price
+        if "real_quote_reserves" in msg:
+            self.real_quote_reserves = as_int(msg.get("real_quote_reserves"))
+
+    @property
+    def real_sol(self):
+        return self.real_quote_reserves / LAMPORTS_PER_SOL
 
 
 class Bot:
-    def __init__(self, hello):
-        self.caps = hello["caps"]
-        fees = hello["fees"]
-        self.tx_fee = int(fees["base_fee_lamports"]) + int(fees["priority_fee_lamports"])
-        self.cash = int(hello["capital"]["lamports"])
-        self.coins = {}           # mint -> Coin, insertion ordered
-        self.positions = {}       # mint -> {tokens, cost, entry_price, peak, since}
-        self.pending_buys = {}    # client_id -> mint
-        self.pending_sells = set()
-        self.traded = set()       # mints we have ever bought (one shot each)
-        self.seq_orders = 0
-        self.slot = 0
+    def __init__(self):
+        self.caps = {}
+        self.tx_fee = 0
+        self.coins = {}
+        self.bought = set()
+        self.pending = {}       # client_id -> (side, mint, quote_lamports)
+        self.pending_sell = set()
+        self.next_id = 1
+        # mint -> [entry_price, position_peak, entry_slot]
+        self.held = {}
 
-    # -- state updates -------------------------------------------------
-    def coin(self, mint, slot):
+    def coin(self, mint):
         c = self.coins.get(mint)
         if c is None:
-            c = Coin(mint, slot)
+            c = Coin(mint)
             self.coins[mint] = c
         return c
 
-    def apply(self, batch):
-        self.slot = batch["slot"]
-        for f in batch["fills"]:
-            cid = f.get("client_id")
-            self.pending_buys.pop(cid, None)
-            self.pending_sells.discard(cid)
-        account = batch["account"]
-        self.cash = int(account["cash_lamports"])
-        held = {}
-        for p in account["positions"]:
-            tokens = int(p["token_amount"])
-            if tokens > 0:
-                held[p["mint"]] = (tokens, int(p["cost_lamports"]))
-        for mint in list(self.positions):
-            if mint not in held:
-                del self.positions[mint]
-        for mint, (tokens, cost) in held.items():
-            pos = self.positions.get(mint)
-            if pos is None:
-                c = self.coins.get(mint)
-                price = c.price if c and c.price else 0.0
-                self.positions[mint] = {"tokens": tokens, "cost": cost,
-                                        "entry_price": price, "peak": price,
-                                        "since": self.slot}
-            else:
-                pos["tokens"] = tokens
-                pos["cost"] = cost
-        for m in batch["marks"]:
-            c = self.coin(m["mint"], m["slot"])
-            self._reserves(c, m)
-        for e in batch["events"]:
-            kind = e["event"]
-            c = self.coin(e["mint"], e["slot"])
-            if kind == "CreateEvent":
-                c.created_slot = e["slot"]
-                c.creator = e.get("creator") or e.get("user")
-                self._reserves(c, e)
-            elif kind == "TradeEvent":
-                self._reserves(c, e)
-                sol = int(e.get("sol_amount") or 0) / LAMPORTS
-                user = e.get("user")
-                if e.get("is_buy"):
-                    c.buyers.add(user)
-                    c.buy_sol += sol
-                    if user is not None and user == c.creator:
-                        c.creator_buy += sol
-                else:
-                    c.sellers.add(user)
-                    c.sell_sol += sol
-                c.recent.append((e["slot"], user, bool(e.get("is_buy")), sol))
-                if len(c.recent) > 400:
-                    c.recent = c.recent[-300:]
-            else:
-                c.complete = True
+    def on_hello(self, msg):
+        self.caps = msg.get("caps") or {}
+        fees = msg.get("fees") or {}
+        self.tx_fee = as_int(fees.get("base_fee_lamports")) + as_int(
+            fees.get("priority_fee_lamports"))
 
-    def _reserves(self, c, e):
-        vt = int(e.get("virtual_token_reserves") or 0)
-        vq = int(e.get("virtual_quote_reserves") or e.get("virtual_sol_reserves") or 0)
-        rq = int(e.get("real_quote_reserves") or e.get("real_sol_reserves") or 0)
-        if vt > 0 and vq > 0:
-            c.price = vq / vt
-            if c.first_price is None:
-                c.first_price = c.price
-            if c.peak_price is None or c.price > c.peak_price:
-                c.peak_price = c.price
-        c.real_sol = rq / LAMPORTS
-
-    # -- decisions -----------------------------------------------------
-    def score(self, c):
-        """Return a stake in lamports if the coin qualifies, else 0."""
-        if c.complete or c.price is None or c.first_price is None:
-            return 0
-        age = self.slot - c.created_slot
-        if age < 0 or age > MAX_AGE_SLOTS:
-            return 0
-        if len(c.buyers) < MIN_BUYERS:
-            return 0
-        if not (MIN_REAL_SOL <= c.real_sol <= MAX_REAL_SOL):
-            return 0
-        total = c.buy_sol + c.sell_sol
-        if total <= 0 or c.buy_sol / total < MIN_BUY_SHARE:
-            return 0
-        runup = c.price / c.first_price
-        if runup < MIN_RUNUP or runup > MAX_RUNUP:
-            return 0
-        if not c.peak_price or not (0.62 * c.peak_price <= c.price <= 0.86 * c.peak_price):
-            return 0  # dip entry: proven curve, pulled back, not collapsed
-        cutoff = self.slot - RECENT_SLOTS
-        recent_buyers = {u for (s, u, b, _sol) in c.recent if b and s >= cutoff}
-        if len(recent_buyers) < MIN_RECENT_BUYERS:
-            return 0
-        recent_net = sum(sol if b else -sol for (s, _u, b, sol) in c.recent if s >= cutoff)
-        if recent_net <= 0:
-            return 0  # flow must be returning, not still leaving
-        # Breadth and depth scale the stake; creator-heavy flow shrinks it.
-        strength = min(1.0, (len(c.buyers) - MIN_BUYERS) / 18.0)
-        depth = min(1.0, c.real_sol / 35.0)
-        stake = BASE_STAKE + int((MAX_STAKE - BASE_STAKE) * (0.6 * strength + 0.4 * depth))
-        if c.buy_sol > 0 and c.creator_buy / c.buy_sol > 0.45:
-            stake //= 2
-        return stake
-
-    def exits(self, orders):
-        for mint in sorted(self.positions):
-            pos = self.positions[mint]
-            c = self.coins.get(mint)
-            if c is None or c.complete or c.price is None:
-                continue
-            if pos["entry_price"] <= 0:
-                pos["entry_price"] = c.price
-                pos["peak"] = c.price
-                continue
-            if c.price > pos["peak"]:
-                pos["peak"] = c.price
-            gain = c.price / pos["entry_price"] - 1.0
-            peak_gain = pos["peak"] / pos["entry_price"] - 1.0
-            reason = (
-                gain <= STOP_LOSS
-                or gain >= TAKE_PROFIT
-                or (peak_gain >= TRAIL_ARM and c.price <= pos["peak"] * (1 - TRAIL_GAP))
-                or self.slot - pos["since"] >= MAX_HOLD_SLOTS
-            )
-            if reason and mint not in self.pending_sells:
-                cid = self._cid()
-                self.pending_sells.add(mint)
-                orders.append({"side": "sell", "client_id": cid, "mint": mint,
-                               "token_amount": str(pos["tokens"]),
-                               "max_slippage_bps": SLIPPAGE_BPS})
-
-    def entries(self, orders):
-        committed = len(self.positions) + len(set(self.pending_buys.values()))
-        slots = self.caps["max_open_positions"] - committed
-        if slots <= 0:
+    def apply_event(self, e):
+        mint = e.get("mint")
+        if not mint:
             return
-        free = self.cash - sum(1 for _ in self.pending_buys) * self.tx_fee
-        cands = []
-        for mint, c in self.coins.items():
-            if mint in self.traded or mint in self.positions:
-                continue
-            stake = self.score(c)
-            if stake > 0:
-                cands.append((-len(c.buyers), -c.real_sol, mint, stake))
-        cands.sort()
-        for _b, _r, mint, stake in cands:
-            if slots <= 0 or len(orders) >= self.caps["max_orders_per_batch"]:
-                break
-            c = self.coins[mint]
-            cap = int(c.real_sol * LAMPORTS) * self.caps["max_order_bps_of_real_reserve"] // 10_000
-            amount = min(stake, cap)
-            if amount < MIN_STAKE or free < amount + self.tx_fee:
-                continue
-            cid = self._cid()
-            self.pending_buys[cid] = mint
-            self.traded.add(mint)
-            orders.append({"side": "buy", "client_id": cid, "mint": mint,
-                           "quote_lamports": str(amount),
-                           "max_slippage_bps": SLIPPAGE_BPS})
-            free -= amount + self.tx_fee
-            slots -= 1
+        kind = e.get("event") or e.get("type")
+        c = self.coin(mint)
+        slot = as_int(e.get("slot"))
+        if kind == "CreateEvent":
+            c.created_slot = slot
+            c.creator = e.get("creator")
+            c.update_reserves(e)
+            # A fresh curve holds no real quote yet, whatever the field says.
+            c.real_quote_reserves = 0
+            if c.price is not None:
+                c.first_price = c.price
+                c.peak_price = c.price
+        elif kind == "TradeEvent":
+            c.update_reserves(e)
+            user = e.get("user")
+            sol = as_int(e.get("sol_amount")) / LAMPORTS_PER_SOL
+            is_buy = bool(e.get("is_buy"))
+            if is_buy:
+                c.buyers.add(user)
+                c.buy_sol += sol
+                if user is not None and user == c.creator:
+                    c.creator_buy += sol
+            else:
+                c.sellers.add(user)
+                c.sell_sol += sol
+            c.recent.append((slot, user, is_buy, sol))
+            # Trades arrive in slot order, so anything older than this
+            # trade's 150-slot window can never count as "recent" again.
+            cutoff = slot - 150
+            while c.recent and c.recent[0][0] < cutoff:
+                c.recent.popleft()
+        elif kind == "CompleteEvent":
+            c.complete = True
 
-    def _cid(self):
-        self.seq_orders += 1
-        return "o%d" % self.seq_orders
+    def entry_candidate(self, c, slot):
+        """Return stake in lamports if the coin passes every entry filter."""
+        if c.complete or c.created_slot is None or c.mint in self.bought:
+            return None
+        age = slot - c.created_slot
+        if age < 0 or age > 2400:
+            return None
+        buyers = len(c.buyers)
+        if buyers < 25:
+            return None
+        real_sol = c.real_sol
+        if real_sol < 15.0 or real_sol > 65.0:
+            return None
+        total = c.buy_sol + c.sell_sol
+        if total <= 0 or c.buy_sol / total < 0.65:
+            return None
+        if not c.price or not c.first_price or not c.peak_price:
+            return None
+        runup = c.price / c.first_price
+        if runup < 1.8 or runup > 7.0:
+            return None
+        if c.price < 0.62 * c.peak_price or c.price > 0.86 * c.peak_price:
+            return None
+        cutoff = slot - 150
+        recent_buyers = set()
+        net = 0.0
+        for rslot, user, is_buy, sol in c.recent:
+            if rslot < cutoff:
+                continue
+            if is_buy:
+                recent_buyers.add(user)
+                net += sol
+            else:
+                net -= sol
+        if len(recent_buyers) < 5 or net <= 0:
+            return None
+        strength = (0.6 * min(1.0, (buyers - 25) / 18.0)
+                    + 0.4 * min(1.0, real_sol / 35.0))
+        stake_sol = 0.03 + (0.12 - 0.03) * strength
+        if c.buy_sol > 0 and c.creator_buy / c.buy_sol > 0.45:
+            stake_sol *= 0.5
+        stake = int(stake_sol * LAMPORTS_PER_SOL)
+        cap = (c.real_quote_reserves
+               * as_int(self.caps.get("max_order_bps_of_real_reserve")) // 10000)
+        amount = min(stake, cap)
+        if amount < MIN_BUY_LAMPORTS:
+            return None
+        return amount
 
-    def on_batch(self, batch):
-        self.apply(batch)
+    def on_batch(self, msg):
+        slot = as_int(msg.get("slot"))
+        for f in msg.get("fills") or []:
+            gone = self.pending.pop(f.get("client_id"), None)
+            if gone and gone[0] == "sell":
+                self.pending_sell.discard(gone[1])
+        account = msg.get("account") or {}
+        cash = as_int(account.get("cash_lamports"))
+        positions = {}
+        for p in account.get("positions") or []:
+            tokens = as_int(p.get("token_amount"))
+            if tokens > 0:
+                positions[p.get("mint")] = tokens
+        for m in msg.get("marks") or []:
+            if m.get("mint"):
+                self.coin(m["mint"]).update_reserves(m)
+        for e in msg.get("events") or []:
+            self.apply_event(e)
+
+        # Track entry price / peak / entry slot for held positions.
+        for mint in list(self.held):
+            if mint not in positions:
+                del self.held[mint]
+        for mint in sorted(positions):
+            c = self.coins.get(mint)
+            price = c.price if c else None
+            if mint not in self.held:
+                if price:
+                    self.held[mint] = [price, price, slot]
+            elif price and price > self.held[mint][1]:
+                self.held[mint][1] = price
+
+        max_orders = as_int(self.caps.get("max_orders_per_batch"), 10**9)
+        max_open = as_int(self.caps.get("max_open_positions"), 10**9)
         orders = []
-        self.exits(orders)
-        self.entries(orders)
-        return orders[: self.caps["max_orders_per_batch"]]
+
+        def emit(order):
+            order["client_id"] = "o%d" % self.next_id
+            self.next_id += 1
+            # Wire order: side, client_id, mint, amount, slippage.
+            amount_key = ("quote_lamports" if order["side"] == "buy"
+                          else "token_amount")
+            wire = {"side": order["side"], "client_id": order["client_id"],
+                    "mint": order["mint"], amount_key: str(order[amount_key]),
+                    "max_slippage_bps": order["max_slippage_bps"]}
+            orders.append(wire)
+            self.pending[wire["client_id"]] = (
+                wire["side"], wire["mint"],
+                as_int(wire.get("quote_lamports")))
+            return wire
+
+        # Exits first, in mint order for determinism.
+        for mint in sorted(positions):
+            if len(orders) >= max_orders:
+                break
+            if mint in self.pending_sell or mint not in self.held:
+                continue
+            c = self.coins.get(mint)
+            if c is None or c.complete or not c.price:
+                continue
+            entry_price, peak, entry_slot = self.held[mint]
+            gain = c.price / entry_price - 1.0
+            peak_gain = peak / entry_price - 1.0
+            should_sell = (
+                gain <= -0.06
+                or gain >= 0.25
+                or (peak_gain >= 0.08 and c.price <= peak * 0.94)
+                or slot - entry_slot >= 700
+            )
+            if should_sell:
+                emit({"side": "sell", "mint": mint,
+                      "token_amount": positions[mint],
+                      "max_slippage_bps": SELL_SLIPPAGE_BPS})
+                self.pending_sell.add(mint)
+
+        # Entries, strongest demand first.
+        committed = len(set(positions) | {
+            mint for side, mint, _ in self.pending.values() if side == "buy"})
+        free = cash
+        for side, _mint, amount in self.pending.values():
+            free -= self.tx_fee
+            if side == "buy":
+                free -= amount
+        candidates = []
+        for mint in sorted(self.coins):
+            if mint in positions:
+                continue
+            c = self.coins[mint]
+            # Cheap rejects before the full filter: finished curves and
+            # coins past the entry age window never become candidates.
+            if c.complete or c.mint in self.bought:
+                continue
+            if c.created_slot is None or slot - c.created_slot > 2400:
+                continue
+            amount = self.entry_candidate(c, slot)
+            if amount is not None:
+                candidates.append((-len(c.buyers), -c.real_sol, mint, amount))
+        candidates.sort()
+        for _neg_buyers, _neg_real, mint, amount in candidates:
+            if len(orders) >= max_orders or committed >= max_open:
+                break
+            if free < amount + self.tx_fee:
+                continue
+            emit({"side": "buy", "mint": mint, "quote_lamports": amount,
+                  "max_slippage_bps": BUY_SLIPPAGE_BPS})
+            self.bought.add(mint)
+            committed += 1
+            free -= amount + self.tx_fee
+
+        return {"type": "reply", "seq": msg.get("seq"), "orders": orders}
 
 
 def main():
-    bot = None
+    bot = Bot()
     out = sys.stdout
     for line in sys.stdin:
         line = line.strip()
         if not line:
             continue
-        msg = json.loads(line)
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
         kind = msg.get("type")
         if kind == "hello":
-            bot = Bot(msg)
+            bot.on_hello(msg)
         elif kind == "batch":
-            orders = bot.on_batch(msg) if bot else []
-            out.write(json.dumps({"type": "reply", "seq": msg["seq"], "orders": orders},
-                                 separators=(",", ":")) + "\n")
+            reply = bot.on_batch(msg)
+            out.write(json.dumps(reply, separators=(",", ":")) + "\n")
             out.flush()
         elif kind == "done":
-            return
+            break
 
 
 if __name__ == "__main__":
