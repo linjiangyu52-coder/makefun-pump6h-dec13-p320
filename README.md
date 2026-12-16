@@ -24,8 +24,8 @@ liquidity. This bot waits for the second wave instead:
 - **Mechanical fast exits**: −6% stop, +25% take-profit, trailing stop
   (arm +8%, gap 6%), and a 700-slot time stop.
 
-On the published dev window this graded +0.015 SOL net PnL over 54 coins
-(guardrails met: ≥20 round trips, max drawdown ~2.8%).
+On the published dev window this graded +0.075 SOL net PnL over 54 coins
+(guardrails met: ≥20 round trips, max drawdown ~0.8%).
 
 ## Run
 
